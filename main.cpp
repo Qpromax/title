@@ -12,6 +12,8 @@
 //   * 用状态机正确剥离 ANSI/CSI/OSC/DCS 序列，而非正则
 //   * UTF-8 感知的截断（按码点而非字节）
 //   * 像 tee 一样处理 SIGPIPE（stdout 断管时以 141 退出）
+//   * 即时透传每个字节：无换行的进度、提示符、流式 token 不会被扣住
+//   * 标题默认写到输出所在终端；私有的 /dev/tty 非阻塞写，绝不拖住透传
 
 #include <cerrno>
 #include <charconv>
@@ -20,7 +22,6 @@
 #include <cstdlib>
 #include <csignal>
 #include <fcntl.h>
-#include <iostream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -34,6 +35,8 @@ struct Config {
     std::string prefix;              // 可选前缀，显示为 "前缀: "
     double interval_ms = 100.0;      // 节流间隔（毫秒）；0 表示每行都更新
     size_t max_len = 120;            // 标题最大码点数
+    bool title = true;               // false: 不更新标题（--no-title）
+    int title_fd = -1;               // -1: 自动选择；>=0: 显式 fd
     bool help = false;
     bool version = false;
 };
@@ -48,50 +51,6 @@ template <typename T>
 bool parse_number(std::string_view s, T& out) {
     auto res = std::from_chars(s.data(), s.data() + s.size(), out);
     return res.ec == std::errc{} && res.ptr == s.data() + s.size();
-}
-
-// 剥离 ANSI/CSI/OSC/DCS 序列以及所有 C0 控制字符，
-// 保留可打印字符和 UTF-8 高位字节。
-std::string strip_sequences(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    std::size_t i = 0;
-    while (i < s.size()) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c == 0x1b) {                  // ESC
-            ++i;
-            if (i >= s.size()) break;     // 行尾孤立 ESC，直接丢弃
-            unsigned char c2 = static_cast<unsigned char>(s[i]);
-            ++i;
-            switch (c2) {
-                case '[':                 // CSI：吃参数，直到终结字节（0x40-0x7e）
-                    while (i < s.size() && !(s[i] >= 0x40 && s[i] <= 0x7e)) ++i;
-                    if (i < s.size()) ++i;
-                    break;
-                case ']':                 // OSC：直到 BEL(0x07) 或 ST(ESC \)
-                    while (i < s.size()) {
-                        if (s[i] == 0x07) { ++i; break; }
-                        if (s[i] == 0x1b && i + 1 < s.size() && s[i + 1] == 0x5c) { i += 2; break; }
-                        ++i;
-                    }
-                    break;
-                case 'P':                 // DCS：直到 BEL 或 ST
-                    while (i < s.size()) {
-                        if (s[i] == 0x07 || (s[i] == 0x1b && i + 1 < s.size() && s[i + 1] == 0x5c)) { ++i; break; }
-                        ++i;
-                    }
-                    break;
-                case '\\':                // ESC \（ST）
-                    break;
-                default:
-                    break;                // 单字符转义序列
-            }
-            continue;
-        }
-        if (c >= 0x20) out.push_back(c);  // 保留可打印字符 + 高位字节
-        ++i;
-    }
-    return out;
 }
 
 // 按码点截断（UTF-8 感知）。max==0 返回空串。
@@ -116,6 +75,108 @@ std::string truncate_codepoints(std::string_view s, size_t max) {
     return std::string(s.data(), i);
 }
 
+// 增量清洗当前标题行：剥离 ANSI/CSI/OSC/DCS 序列以及 C0 控制字符（含 DEL），
+// 保留可打印字符和 UTF-8 高位字节。状态跨 read() 分块保持，换行时由调用方 reset()。
+// 可见文本按字节封顶：max 个码点最多需要 max*4 字节，避免超长无换行行无限占内存。
+class TitleCleaner {
+public:
+    explicit TitleCleaner(size_t max_codepoints) : max_codepoints_(max_codepoints) {
+        const size_t max_bytes = static_cast<size_t>(-1);
+        byte_cap_ = max_codepoints > (max_bytes - 16) / 4
+                        ? max_bytes
+                        : max_codepoints * 4 + 16;
+    }
+
+    void reset() {
+        state_ = State::Normal;
+        text_.clear();
+    }
+
+    void feed(char ch) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (state_) {
+            case State::Normal:
+                if (c == 0x1b) state_ = State::Esc;
+                else append_visible(c);
+                break;
+            case State::Esc:              // ESC x：单字符转义、CSI、OSC 或 DCS
+                if (c == '[') state_ = State::Csi;
+                else if (c == ']') state_ = State::Osc;
+                else if (c == 'P') state_ = State::Dcs;
+                else state_ = State::Normal;
+                break;
+            case State::Csi:              // 参数直到终结字节（0x40-0x7e）
+                if (c >= 0x40 && c <= 0x7e) state_ = State::Normal;
+                break;
+            case State::Osc:              // 直到 BEL(0x07) 或 ST(ESC \)
+                if (c == 0x07) state_ = State::Normal;
+                else if (c == 0x1b) state_ = State::OscEsc;
+                break;
+            case State::OscEsc:
+                if (c == '\\' || c == 0x07) state_ = State::Normal;
+                else if (c != 0x1b) state_ = State::Osc;
+                break;
+            case State::Dcs:              // 直到 BEL 或 ST(ESC \)
+                if (c == 0x07) state_ = State::Normal;
+                else if (c == 0x1b) state_ = State::DcsEsc;
+                break;
+            case State::DcsEsc:
+                if (c == '\\' || c == 0x07) state_ = State::Normal;
+                else if (c != 0x1b) state_ = State::Dcs;
+                break;
+        }
+    }
+
+    std::string result() const {
+        return truncate_codepoints(text_, max_codepoints_);
+    }
+
+private:
+    enum class State { Normal, Esc, Csi, Osc, OscEsc, Dcs, DcsEsc };
+
+    void append_visible(unsigned char c) {
+        if (c < 0x20 || c == 0x7f) return;
+        if (text_.size() >= byte_cap_) return;
+        text_.push_back(static_cast<char>(c));
+    }
+
+    State state_ = State::Normal;
+    size_t max_codepoints_;
+    size_t byte_cap_;
+    std::string text_;
+};
+
+// 即时透传：把一段数据完整写到 stdout。0=成功，141=断管，1=其他错误。
+int write_stdout(const char* data, size_t len) {
+    while (len > 0) {
+        const ssize_t n = ::write(STDOUT_FILENO, data, len);
+        if (n > 0) {
+            data += n;
+            len -= static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return (n < 0 && errno == EPIPE) ? 141 : 1;
+    }
+    return 0;
+}
+
+// 标题写入是尽力而为：EAGAIN/EPIPE 或其他错误都直接丢弃，不能影响透传。
+void write_title(int fd, const std::string& seq) {
+    const char* p = seq.data();
+    size_t left = seq.size();
+    while (left > 0) {
+        const ssize_t n = ::write(fd, p, left);
+        if (n > 0) {
+            p += n;
+            left -= static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return;
+    }
+}
+
 void print_help() {
     std::fputs(
         "Usage: title [OPTIONS] [PREFIX]\n"
@@ -127,6 +188,10 @@ void print_help() {
         "  -p, --prefix=PREFIX   标题前缀（显示为 \"前缀: \"）\n"
         "  -i, --interval=MS     节流间隔（毫秒），默认 100；0 表示每行都更新\n"
         "  -l, --max-length=N    标题最大码点数，默认 120\n"
+        "      --title-fd=N      标题写入文件描述符 N（1=stdout，2=stderr）；\n"
+        "                        默认自动：stdout 为终端时写 stdout，否则 stderr\n"
+        "                        为终端时写 stderr，否则写 /dev/tty\n"
+        "      --no-title        不输出标题序列，只透传数据\n"
         "  -h, --help            显示本帮助\n"
         "  -V, --version         显示版本\n",
         stdout);
@@ -181,6 +246,23 @@ int parse_args(int argc, char** argv, Config& cfg) {
             cfg.max_len = v;
             continue;
         }
+        if (a == "--no-title") {
+            cfg.title = false;
+            continue;
+        }
+        if (a == "--title-fd") {
+            if (i + 1 >= argc) die("--title-fd 需要参数");
+            int v;
+            if (!parse_number(argv[++i], v) || v < 0) die("无效的 --title-fd");
+            cfg.title_fd = v;
+            continue;
+        }
+        if (a.rfind("--title-fd=", 0) == 0) {
+            int v;
+            if (!parse_number(a.substr(11), v) || v < 0) die("无效的 --title-fd");
+            cfg.title_fd = v;
+            continue;
+        }
 
         if (a.empty()) continue;
         if (a[0] == '-') {
@@ -202,9 +284,28 @@ int main(int argc, char** argv) {
     if (cfg.version) { std::puts(VERSION); return 0; }
     if (cfg.interval_ms < 0) { die("--interval 不能为负"); }
 
-    // 标题输出：优先控制终端 /dev/tty，失败回退 stderr（与原脚本一致）。
-    int title_fd = ::open("/dev/tty", O_WRONLY);
-    if (title_fd < 0) title_fd = fileno(stderr);
+    // 标题输出目标：显式 fd 优先；否则写到承载输出的终端。
+    // 在 SSH/远程桌面转发场景中 /dev/tty 可能不是用户看到的终端，甚至没有
+    // 读取方：写满 pty 缓冲区后 write() 会阻塞，整个透传随之停住。
+    // 因此 stdout 是终端时直接写 stdout（与数据同一条流，也保证能到达远端），
+    // 私有打开的 /dev/tty 使用 O_NONBLOCK，无人读取时宁可丢标题。
+    int title_fd = -1;
+    bool own_title_fd = false;
+    if (cfg.title) {
+        if (cfg.title_fd >= 0) {
+            title_fd = cfg.title_fd;
+        } else if (isatty(STDOUT_FILENO)) {
+            title_fd = STDOUT_FILENO;
+        } else if (isatty(STDERR_FILENO)) {
+            title_fd = STDERR_FILENO;
+        } else {
+            int fd = ::open("/dev/tty", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+            if (fd >= 0) {
+                title_fd = fd;
+                own_title_fd = true;
+            }
+        }
+    }
 
     // 忽略 SIGPIPE：标题 fd 断管不应杀死透传；stdout 断管由我们按 tee 语义处理。
     std::signal(SIGPIPE, SIG_IGN);
@@ -216,46 +317,56 @@ int main(int argc, char** argv) {
     // 与原脚本 last_us=0 等价：第一行必定更新标题，之后按间隔节流
     Clock::time_point last_update = Clock::time_point();
     std::string last_title;
-    std::string line;
+    std::string last_candidate;
+    bool have_candidate = false;
+    TitleCleaner cleaner(cfg.max_len);
 
-    // 逐字符读取，保证与 tee 透传一致：
-    //   * std::string 可容纳 NUL 字节，按原始字节写出（fputs 会在 NUL 处截断）
-    //   * 行尾换行符只在真正读到时才输出；输入结尾没有换行符时不补
-    while (true) {
-        line.clear();
-        char c;
-        bool got_nl = false;
-        while (std::cin.get(c)) {
-            if (c == '\n') { got_nl = true; break; }
-            line.push_back(c);
-        }
-        if (line.empty() && !got_nl) break;  // 输入结束且无数据
+    auto emit_title = [&](const std::string& t, bool force) {
+        if (title_fd < 0) return;
+        const auto now = Clock::now();
+        if (!force && now - last_update < interval_ns) return;
+        last_update = now;
+        if (t == last_title) return;
+        last_title = t;
+        const std::string full = cfg.prefix.empty() ? t : cfg.prefix + ": " + t;
+        const std::string seq = "\033]0;" + full + "\007";
+        write_title(title_fd, seq);
+    };
 
-        // 原样透传
-        if (!line.empty()) std::fwrite(line.data(), 1, line.size(), stdout);
-        if (got_nl) std::putc('\n', stdout);
-        std::fflush(stdout);
-        if (std::ferror(stdout)) {
-            const int e = errno;
-            if (e == EPIPE) return 141;  // stdout 断管，等价于 tee 被 SIGPIPE 终止
-            die("stdout 写入失败");
-        }
+    // 即时透传：read() 到多少就立刻 write() 多少，绝不等换行符。
+    // 标题仍按完整行、按间隔节流；输入结束时再补写一次最后一行（即使没有换行）。
+    char buf[65536];
+    bool line_pending = false;
+    for (;;) {
+        ssize_t n;
+        do { n = ::read(STDIN_FILENO, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+        if (n < 0) die("stdin 读取失败");
+        if (n == 0) break;
 
-        // 节流更新标题
-        auto now = Clock::now();
-        if (now - last_update >= interval_ns) {
-            last_update = now;
-            std::string t = truncate_codepoints(strip_sequences(line), cfg.max_len);
-            if (t != last_title) {
-                last_title = t;
-                const std::string full = cfg.prefix.empty() ? t : cfg.prefix + ": " + t;
-                const std::string seq = "\033]0;" + full + "\007";
-                ssize_t w = ::write(title_fd, seq.c_str(), seq.size());
-                (void)w;  // 标题为尽力而为，写失败不影响透传
+        const int rc = write_stdout(buf, static_cast<size_t>(n));
+        if (rc == 141) return 141;     // stdout 断管，等价于 tee 被 SIGPIPE 终止
+        if (rc != 0) die("stdout 写入失败");
+
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                last_candidate = cleaner.result();
+                have_candidate = true;
+                emit_title(last_candidate, false);
+                cleaner.reset();
+                line_pending = false;
+            } else {
+                cleaner.feed(buf[i]);
+                line_pending = true;
             }
         }
     }
 
-    ::close(title_fd);
+    if (line_pending) {
+        last_candidate = cleaner.result();
+        have_candidate = true;
+    }
+    if (have_candidate) emit_title(last_candidate, true);
+
+    if (own_title_fd) ::close(title_fd);
     return 0;
 }
