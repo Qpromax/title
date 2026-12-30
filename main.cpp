@@ -1,19 +1,11 @@
 // title.cpp — 把命令输出实时透传，同时更新终端标题栏（OSC 0）
 //
-// 作为 title.sh 的等价替换，兼容其用法：
 //
-//     some_command | ./title "任务名"
+//     some_command | ./title
 //
-// 构建：g++ -std=c++17 -O2 -Wall -Wextra -o title main.cpp
+// 构建：g++ -std=c++17 -O2 -o title main.cpp
 //
-// 相比 shell 版本的改进：
-//   * 更新标题时不再 fork/exec awk、tr 子进程，清洗全部内联完成
-//   * 用 std::chrono 精确节流，不依赖 bash 5.0+ 的 EPOCHREALTIME
-//   * 用状态机正确剥离 ANSI/CSI/OSC/DCS 序列，而非正则
-//   * UTF-8 感知的截断（按码点而非字节）
-//   * 像 tee 一样处理 SIGPIPE（stdout 断管时以 141 退出）
-//   * 即时透传每个字节：无换行的进度、提示符、流式 token 不会被扣住
-//   * 标题默认写到输出所在终端；私有的 /dev/tty 非阻塞写，绝不拖住透传
+//
 
 #include <cerrno>
 #include <charconv>
@@ -29,7 +21,7 @@
 
 namespace {
 
-const char* const VERSION = "title 1.0.0";
+const char* const VERSION = "title 0.1.1";
 
 struct Config {
     std::string prefix;              // 可选前缀，显示为 "前缀: "
@@ -94,35 +86,32 @@ public:
 
     void feed(char ch) {
         const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == 0x18 || c == 0x1a) {     // CAN/SUB：终止任意控制序列
+            state_ = State::Normal;
+            return;
+        }
         switch (state_) {
             case State::Normal:
                 if (c == 0x1b) state_ = State::Esc;
                 else append_visible(c);
                 break;
             case State::Esc:              // ESC x：单字符转义、CSI、OSC 或 DCS
-                if (c == '[') state_ = State::Csi;
+                if (c == 0x1b) state_ = State::Esc;
+                else if (c == '[') state_ = State::Csi;
                 else if (c == ']') state_ = State::Osc;
-                else if (c == 'P') state_ = State::Dcs;
+                else if (c == 'P' || c == 'X' || c == '^' || c == '_') state_ = State::String;
                 else state_ = State::Normal;
                 break;
             case State::Csi:              // 参数直到终结字节（0x40-0x7e）
-                if (c >= 0x40 && c <= 0x7e) state_ = State::Normal;
+                if (c == 0x1b) state_ = State::Esc;
+                else if (c >= 0x40 && c <= 0x7e) state_ = State::Normal;
                 break;
             case State::Osc:              // 直到 BEL(0x07) 或 ST(ESC \)
                 if (c == 0x07) state_ = State::Normal;
-                else if (c == 0x1b) state_ = State::OscEsc;
+                else if (c == 0x1b) state_ = State::Esc;
                 break;
-            case State::OscEsc:
-                if (c == '\\' || c == 0x07) state_ = State::Normal;
-                else if (c != 0x1b) state_ = State::Osc;
-                break;
-            case State::Dcs:              // 直到 BEL 或 ST(ESC \)
-                if (c == 0x07) state_ = State::Normal;
-                else if (c == 0x1b) state_ = State::DcsEsc;
-                break;
-            case State::DcsEsc:
-                if (c == '\\' || c == 0x07) state_ = State::Normal;
-                else if (c != 0x1b) state_ = State::Dcs;
+            case State::String:           // DCS/SOS/PM/APC：直到 ST(ESC \)
+                if (c == 0x1b) state_ = State::Esc;
                 break;
         }
     }
@@ -132,7 +121,7 @@ public:
     }
 
 private:
-    enum class State { Normal, Esc, Csi, Osc, OscEsc, Dcs, DcsEsc };
+    enum class State { Normal, Esc, Csi, Osc, String };
 
     void append_visible(unsigned char c) {
         if (c < 0x20 || c == 0x7f) return;
@@ -144,6 +133,71 @@ private:
     size_t max_codepoints_;
     size_t byte_cap_;
     std::string text_;
+};
+
+// 跟踪已经透传到终端的字节流处于何种解析状态。
+// 只有回到 ground（不在 ESC/CSI/OSC/DCS 等序列中）且没有半个 UTF-8 字符时，
+// 才能安全地插入标题 OSC；否则会把远端 zsh/zle 的光标控制序列截断，
+// 导致历史补全、重绘时文字叠在一起。
+class OutputState {
+public:
+    void feed(unsigned char c) {
+        if (c == 0x18 || c == 0x1a) {       // CAN/SUB：终止任意控制序列
+            state_ = State::Normal;
+            utf8_need_ = 0;
+            return;
+        }
+        switch (state_) {
+            case State::Normal:
+                if (c == 0x1b) {
+                    state_ = State::Esc;
+                    utf8_need_ = 0;
+                } else {
+                    update_utf8(c);
+                }
+                break;
+            case State::Esc:
+                if (c == 0x1b) state_ = State::Esc;
+                else if (c == '[') state_ = State::Csi;
+                else if (c == ']') state_ = State::Osc;
+                else if (c == 'P' || c == 'X' || c == '^' || c == '_') state_ = State::String;
+                else state_ = State::Normal;
+                break;
+            case State::Csi:
+                if (c == 0x1b) state_ = State::Esc;
+                else if (c >= 0x40 && c <= 0x7e) state_ = State::Normal;
+                break;
+            case State::Osc:
+                if (c == 0x07) state_ = State::Normal;   // BEL
+                else if (c == 0x1b) state_ = State::Esc; // ESC 可能开始 ST
+                break;
+            case State::String:
+                if (c == 0x1b) state_ = State::Esc;
+                break;
+        }
+    }
+
+    bool safe() const {
+        return state_ == State::Normal && utf8_need_ == 0;
+    }
+
+private:
+    enum class State { Normal, Esc, Csi, Osc, String };
+
+    void update_utf8(unsigned char c) {
+        if (utf8_need_ > 0) {
+            if ((c & 0xc0) == 0x80) { --utf8_need_; return; }
+            utf8_need_ = 0;             // 非法续接字节：按新字符处理
+        }
+        if (c < 0x80) return;
+        if (c >= 0xc2 && c <= 0xdf) utf8_need_ = 1;
+        else if (c >= 0xe0 && c <= 0xef) utf8_need_ = 2;
+        else if (c >= 0xf0 && c <= 0xf4) utf8_need_ = 3;
+        else utf8_need_ = 0;            // 非法前导字节/孤立续接字节
+    }
+
+    State state_ = State::Normal;
+    unsigned char utf8_need_ = 0;
 };
 
 // 即时透传：把一段数据完整写到 stdout。0=成功，141=断管，1=其他错误。
@@ -317,18 +371,24 @@ int main(int argc, char** argv) {
     // 与原脚本 last_us=0 等价：第一行必定更新标题，之后按间隔节流
     Clock::time_point last_update = Clock::time_point();
     std::string last_title;
-    std::string last_candidate;
     bool have_candidate = false;
     TitleCleaner cleaner(cfg.max_len);
+    OutputState output_state;
+    std::string pending_title;
+    bool title_pending = false;
 
-    auto emit_title = [&](const std::string& t, bool force) {
-        if (title_fd < 0) return;
+    // 标题序列只能在输出流的安全边界插入：否则会截断远端输出的
+    // CSI/OSC 序列或 UTF-8 字符。不安全时保留 pending，等下一块数据后再试。
+    auto flush_title = [&](bool force) {
+        if (title_fd < 0 || !title_pending) return;
+        if (!output_state.safe()) return;
         const auto now = Clock::now();
         if (!force && now - last_update < interval_ns) return;
         last_update = now;
-        if (t == last_title) return;
-        last_title = t;
-        const std::string full = cfg.prefix.empty() ? t : cfg.prefix + ": " + t;
+        title_pending = false;
+        if (pending_title == last_title) return;
+        last_title = pending_title;
+        const std::string full = cfg.prefix.empty() ? pending_title : cfg.prefix + ": " + pending_title;
         const std::string seq = "\033]0;" + full + "\007";
         write_title(title_fd, seq);
     };
@@ -348,10 +408,11 @@ int main(int argc, char** argv) {
         if (rc != 0) die("stdout 写入失败");
 
         for (ssize_t i = 0; i < n; ++i) {
+            output_state.feed(static_cast<unsigned char>(buf[i]));
             if (buf[i] == '\n') {
-                last_candidate = cleaner.result();
+                pending_title = cleaner.result();
                 have_candidate = true;
-                emit_title(last_candidate, false);
+                title_pending = true;
                 cleaner.reset();
                 line_pending = false;
             } else {
@@ -359,13 +420,15 @@ int main(int argc, char** argv) {
                 line_pending = true;
             }
         }
+        flush_title(false);
     }
 
     if (line_pending) {
-        last_candidate = cleaner.result();
+        pending_title = cleaner.result();
         have_candidate = true;
+        title_pending = true;
     }
-    if (have_candidate) emit_title(last_candidate, true);
+    if (have_candidate) flush_title(true);
 
     if (own_title_fd) ::close(title_fd);
     return 0;
