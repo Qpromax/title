@@ -47,8 +47,43 @@ jobs:
           path: ${{ env.ARCHIVE_NAME }}
           if-no-files-found: error
 
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write build script
+        run: |
+          cat > build.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          CXX="${CXX:-c++}"
+          if ! command -v "$CXX" >/dev/null 2>&1; then
+            echo "Error: C++ compiler not found." >&2
+            echo "On macOS, install Xcode Command Line Tools: xcode-select --install" >&2
+            exit 1
+          fi
+          "$CXX" -std=c++17 -O2 -o title main.cpp
+          chmod +x title
+          echo "Built ./title"
+          EOF
+          chmod +x build.sh
+
+      - name: Package source
+        run: |
+          ARCHIVE_NAME="title-${{ github.ref_name }}-source.tar.gz"
+          tar -czf "$ARCHIVE_NAME" main.cpp README.md build.sh
+          echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
+
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: title-source
+          path: ${{ env.ARCHIVE_NAME }}
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, source]
     runs-on: ubuntu-latest
     permissions:
       contents: write
