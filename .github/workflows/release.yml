@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: title-linux-x64
+            binary: title
+            archive: title-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: title-macos-arm64
+            binary: title
+            archive: title-macos-arm64.tar.gz
+          - os: windows-latest
+            artifact: title-windows-x64
+            binary: title.exe
+            archive: title-windows-x64.zip
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+
+      - name: Build (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          g++ -std=c++17 -O2 -o ${{ matrix.binary }} main.cpp
+          chmod +x ${{ matrix.binary }}
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          g++ -std=c++17 -O2 -o ${{ matrix.binary }} main.cpp
+          # 如果代码仍引用了 POSIX 函数，可能需要额外链接：
+          # g++ -std=c++17 -O2 -static -o title.exe main.cpp
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          tar -czf ${{ matrix.archive }} ${{ matrix.binary }} README.md
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ${{ matrix.binary }}, README.md -DestinationPath ${{ matrix.archive }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
